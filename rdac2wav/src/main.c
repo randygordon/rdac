@@ -19,7 +19,7 @@ long fsize(const char *const name);
 void convertMTP(char *inFileName, char *outFileName, int sampleRate, int bitDepth);
 void convertVSR(char *inFileName, char *outFileName, int sampleRate, int bitDepth);
 void convertMT1(char *inFileName, char *outFileName, int sampleRate, int bitDepth);
-void convertMT2(char *inFileName, char *outFileName, int sampleRate, int bitDepth, char *clusterSize);
+void convertMT2(char *inFileName, char *outFileName, int sampleRate, int bitDepth, char *clusterSize, int nSkip);
 void convertM16(char *inFileName, char *outFileName, int sampleRate, int bitDepth);
 void convertM24(char *inFileName, char *outFileName, int sampleRate, int bitDepth, char *clusterSize);
 void convertCDR(char *inFileName, char *outFileName, int sampleRate, int bitDepth);
@@ -42,6 +42,7 @@ int main(int argc, char **argv)
     char *clusterSize = "32k";
     int   sampleRate  = 44100;
     int   bitDepth    = 0;
+    int   nSkip = 0;
 
     // Very basic argument processing
     i = 1;
@@ -62,6 +63,10 @@ int main(int argc, char **argv)
         else if (!strcmp(argv[i], "-c")) {
             if (++i >= argc) break;
             clusterSize = argv[i];
+        }
+        else if (!strcmp(argv[i], "-s")) {
+            if (++i >= argc) break;
+            nSkip = atoi(argv[i]);
         }
         else {
             // Process file name
@@ -113,7 +118,7 @@ int main(int argc, char **argv)
     if      (stricmp(rdacMode, "mtp") == 0) convertMTP(inFileName, outFileName, sampleRate, bitDepth);
     else if (stricmp(rdacMode, "vsr") == 0) convertVSR(inFileName, outFileName, sampleRate, bitDepth);
     else if (stricmp(rdacMode, "mt1") == 0) convertMT1(inFileName, outFileName, sampleRate, bitDepth);
-    else if (stricmp(rdacMode, "mt2") == 0) convertMT2(inFileName, outFileName, sampleRate, bitDepth, clusterSize);
+    else if (stricmp(rdacMode, "mt2") == 0) convertMT2(inFileName, outFileName, sampleRate, bitDepth, clusterSize, nSkip);
     else if (stricmp(rdacMode, "m16") == 0) convertM16(inFileName, outFileName, sampleRate, bitDepth);
     else if (stricmp(rdacMode, "m24") == 0) convertM24(inFileName, outFileName, sampleRate, bitDepth, clusterSize);
     else if (stricmp(rdacMode, "cdr") == 0) convertCDR(inFileName, outFileName, sampleRate, bitDepth);
@@ -276,7 +281,7 @@ void convertMT1(char *inFileName, char *outFileName, int sampleRate, int bitDept
     fclose(fout);
 }
 //*****************************************************************************
-void convertMT2(char *inFileName, char *outFileName, int sampleRate, int bitDepth, char *clusterSize)
+void convertMT2(char *inFileName, char *outFileName, int sampleRate, int bitDepth, char *clusterSize, int nSkip)
 {
     int i;
 
@@ -306,6 +311,10 @@ void convertMT2(char *inFileName, char *outFileName, int sampleRate, int bitDept
         pageSize      = 65536;
         blocksPerPage = 5460;
     }
+    else if (stricmp(clusterSize,"1024k") == 0) {
+        pageSize      = 1048576;
+        blocksPerPage = 87360;
+    }
 
     int pagePadBytes  = pageSize - blocksPerPage*12;
     int numPages      = ((int)fileSize)/pageSize;
@@ -320,6 +329,8 @@ void convertMT2(char *inFileName, char *outFileName, int sampleRate, int bitDept
     unsigned char in[12];  // Input MT2 RDAC block
     int           out[16]; // Output 16-bit samples
     unsigned char dummy[200];
+
+    fread(dummy, 1, nSkip, fin);
 
     int d0 = 0;
 
@@ -521,6 +532,7 @@ int isSupportedClusterSize(char *size)
 {
     if (stricmp(size, "32k") == 0) return 1;
     if (stricmp(size, "64k") == 0) return 1;
+    if (stricmp(size, "1024k") == 0) return 1;
     return 0;
 }
 //*****************************************************************************

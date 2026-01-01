@@ -9,3 +9,8 @@ All the important bits for decoding RDAC and unscrambling the custom FAT file fo
 Enjoy!
 
 Randy
+
+## J8R to WAV
+
+./rdac2wav -m MT2 -r 88200 -d 16 -c 1024K -s 56 PHRASE0020.J8R out.wav
+
