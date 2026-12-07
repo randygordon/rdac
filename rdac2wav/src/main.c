@@ -14,19 +14,73 @@
     Special thanks to Danielo for solving many of the MTP patterns.
 */
 
-long fsize(const char *const name);
+//*****************************************************************************
+// Mode table
+//
+// Every RDAC mode is read the same way: fixed-size blocks in, 16 sample
+// frames out per block. What differs between modes is captured in this
+// table, so a single conversion loop (convert() below) handles them all.
+//*****************************************************************************
 
-void convertMTP(char *inFileName, char *outFileName, int sampleRate, int bitDepth);
-void convertVSR(char *inFileName, char *outFileName, int sampleRate, int bitDepth);
-void convertMT1(char *inFileName, char *outFileName, int sampleRate, int bitDepth);
-void convertMT2(char *inFileName, char *outFileName, int sampleRate, int bitDepth, char *clusterSize);
-void convertM16(char *inFileName, char *outFileName, int sampleRate, int bitDepth);
-void convertM24(char *inFileName, char *outFileName, int sampleRate, int bitDepth, char *clusterSize);
-void convertCDR(char *inFileName, char *outFileName, int sampleRate, int bitDepth);
+// Uniform decoder signature. 'state' carries the previous block's last sample
+// for the predictive RDAC modes; the linear modes ignore it.
+typedef void (*blockDecoder)(int *state, unsigned char *in, int *out);
 
-int isSupportedMode(char *mode);
-int isSupportedClusterSize(char *size);
-int isSupportedBitDepth(int bitDepth);
+typedef struct {
+    const char  *name;          // value accepted by -m
+    blockDecoder decode;
+    int          blockBytes;    // bytes read per block
+    int          nativeBits;    // bit depth the decoder produces (16 or 24)
+    int          channels;      // 1, or 2 for CDR
+    int          blocksPer32k;  // >0 if blocks are packed into 32K clusters...
+    int          blocksPer64k;  // ...or 64K clusters, with padding at the end
+} modeInfo;
+
+static void decMTP(int *s, unsigned char *in, int *out) { decodeMTP(*s, in, out); *s = out[15]; }
+static void decMT1(int *s, unsigned char *in, int *out) { decodeMT1(*s, in, out); *s = out[15]; }
+static void decMT2(int *s, unsigned char *in, int *out) { decodeMT2(*s, in, out); *s = out[15]; }
+static void decM16(int *s, unsigned char *in, int *out) { (void)s; decodeM16(in, out); }
+static void decM24(int *s, unsigned char *in, int *out) { (void)s; decodeM24(in, out); }
+static void decCDR(int *s, unsigned char *in, int *out) { (void)s; decodeCDR(in, out); }
+
+static void decVSR(int *s, unsigned char *in, int *out)
+{
+    // VSR mode is like MTP, but seems to need this bit of post-processing.
+    // The predictor state is taken *before* the post-processing.
+    int j;
+    decodeMTP(*s, in, out);
+    *s = out[15];
+    for (j = 0; j < 16; j++) {
+        if      (out[j] >=  65536) out[j] -= 65536;
+        else if (out[j] <= -65536) out[j] += 65536;
+        else                       out[j] = 0;
+    }
+}
+
+static const modeInfo MODES[] = {
+    // name   decoder  bytes  bits  ch   /32K   /64K
+    { "mtp",  decMTP,     16,   24,  1,     0,     0 },
+    { "vsr",  decVSR,     16,   24,  1,     0,     0 },
+    { "mt1",  decMT1,     16,   16,  1,     0,     0 },
+    { "mt2",  decMT2,     12,   16,  1,  2730,  5460 },
+    { "m16",  decM16,     32,   16,  1,     0,     0 },
+    { "m24",  decM24,     48,   24,  1,   682,  1364 },
+    { "cdr",  decCDR,     64,   16,  2,     0,     0 },
+};
+#define NUM_MODES ((int)(sizeof(MODES)/sizeof(MODES[0])))
+
+static const modeInfo *findMode(const char *name)
+{
+    int i;
+    for (i = 0; i < NUM_MODES; i++)
+        if (stricmp(name, MODES[i].name) == 0) return &MODES[i];
+    return NULL;
+}
+
+void convert(const modeInfo *mode, char *inFileName, char *outFileName,
+             int sampleRate, int bitDepth, char *clusterSize);
+int  isSupportedClusterSize(char *size);
+int  isSupportedBitDepth(int bitDepth);
 long fsize(const char *const name);
 
 
@@ -71,19 +125,16 @@ int main(int argc, char **argv)
         i++;
     }
 
-    // Set default bit-depth if not specified.
-    if (bitDepth == 0) {
-        if      (stricmp(rdacMode, "mtp") == 0) bitDepth = 24;
-        else if (stricmp(rdacMode, "vsr") == 0) bitDepth = 24;
-        else if (stricmp(rdacMode, "m24") == 0) bitDepth = 24;
-        else                                    bitDepth = 16;
-    }
+    const modeInfo *mode = findMode(rdacMode);
+
+    // Default bit depth: whatever the mode natively produces.
+    if (bitDepth == 0 && mode != NULL) bitDepth = mode->nativeBits;
 
     // Show usage if arguments are invalid
     if (inFileName  == NULL || strlen(inFileName)  == 0 ||
         outFileName == NULL || strlen(outFileName) == 0 ||
+        mode == NULL ||
         !isSupportedBitDepth(bitDepth) ||
-        !isSupportedMode(rdacMode) ||
         !isSupportedClusterSize(clusterSize)) {
 
         printf("\n");
@@ -110,411 +161,83 @@ int main(int argc, char **argv)
         exit(0);
     }
 
-    if      (stricmp(rdacMode, "mtp") == 0) convertMTP(inFileName, outFileName, sampleRate, bitDepth);
-    else if (stricmp(rdacMode, "vsr") == 0) convertVSR(inFileName, outFileName, sampleRate, bitDepth);
-    else if (stricmp(rdacMode, "mt1") == 0) convertMT1(inFileName, outFileName, sampleRate, bitDepth);
-    else if (stricmp(rdacMode, "mt2") == 0) convertMT2(inFileName, outFileName, sampleRate, bitDepth, clusterSize);
-    else if (stricmp(rdacMode, "m16") == 0) convertM16(inFileName, outFileName, sampleRate, bitDepth);
-    else if (stricmp(rdacMode, "m24") == 0) convertM24(inFileName, outFileName, sampleRate, bitDepth, clusterSize);
-    else if (stricmp(rdacMode, "cdr") == 0) convertCDR(inFileName, outFileName, sampleRate, bitDepth);
-}
-//*****************************************************************************
-void convertMTP(char *inFileName, char *outFileName, int sampleRate, int bitDepth)
-{
-    int i;
-
-    FILE *fin  = fopen(inFileName,  "rb");
-    FILE *fout = fopen(outFileName, "wb");
-
-    if (fin == NULL) {
-        printf("Unable to open input file: %s.\n", inFileName);
-        exit(1);
-    }
-    if (fout == NULL) {
-        printf("Unable to open output file: %s.\n", outFileName);
-        exit(1);
-    }
-
-    int fileSize  = fsize(inFileName);
-    int numBlocks = fileSize/16;
-
-    // Write the WAV header
-    int  numSamples = numBlocks*16;
-    writeWavHeader(fout, numSamples, sampleRate, bitDepth, 1);
-
-    unsigned char in[16];  // Input MTP RDAC block
-    int           out[16]; // Output 24-bit samples
-
-    int d0 = 0;
-
-    if (bitDepth == 24) {
-        for (i=0; i<numBlocks; i++) {
-            fread(in, 1, 16, fin);
-            decodeMTP(d0, in, out);
-            writeWavSamples24(fout, out);
-            d0 = out[15];
-        }
-    }
-    else if (bitDepth == 16) {
-        for (i=0; i<numBlocks; i++) {
-            fread(in, 1, 16, fin);
-            decodeMTP(d0, in, out);
-            writeWavSamples24as16(fout, out);
-            d0 = out[15];
-        }
-    }
-    fclose(fin);
-    fclose(fout);
-}
-//*****************************************************************************
-void convertVSR(char *inFileName, char *outFileName, int sampleRate, int bitDepth)
-{
-    int i, j;
-
-    FILE *fin  = fopen(inFileName,  "rb");
-    FILE *fout = fopen(outFileName, "wb");
-
-    if (fin == NULL) {
-        printf("Unable to open input file: %s.\n", inFileName);
-        exit(1);
-    }
-    if (fout == NULL) {
-        printf("Unable to open output file: %s.\n", outFileName);
-        exit(1);
-    }
-
-    int fileSize  = fsize(inFileName);
-    int numBlocks = fileSize/16;
-
-    // Write the WAV header
-    int  numSamples = numBlocks*16;
-    writeWavHeader(fout, numSamples, sampleRate, bitDepth, 1);
-
-    unsigned char in[16];  // Input VSR RDAC block
-    int           out[16]; // Output 24-bit samples
-
-    int d0 = 0;
-
-    if (bitDepth == 24) {
-        for (i=0; i<numBlocks; i++) {
-            fread(in, 1, 16, fin);
-            decodeMTP(d0, in, out);
-            d0 = out[15];
-            // VSR mode is like MTP, but seems to need this bit of post-processing.
-            for (j=0;j<16; j++) {
-                if      (out[j] >=  65536) out[j] -= 65536;
-                else if (out[j] <= -65536) out[j] += 65536;
-                else                       out[j] = 0;
-            }
-            writeWavSamples24(fout, out);
-        }
-    }
-    else if (bitDepth == 16) {
-        for (i=0; i<numBlocks; i++) {
-            fread(in, 1, 16, fin);
-            decodeMTP(d0, in, out);
-            d0 = out[15];
-            // VSR mode is like MTP, but seems to need this bit of post-processing.
-            for (j=0;j<16; j++) {
-                if      (out[j] >=  65536) out[j] -= 65536;
-                else if (out[j] <= -65536) out[j] += 65536;
-                else                       out[j] = 0;
-            }
-            writeWavSamples24as16(fout, out);
-        }
-    }
-    fclose(fin);
-    fclose(fout);
-}
-//*****************************************************************************
-void convertMT1(char *inFileName, char *outFileName, int sampleRate, int bitDepth)
-{
-    int i;
-
-    FILE *fin  = fopen(inFileName,  "rb");
-    FILE *fout = fopen(outFileName, "wb");
-
-    if (fin == NULL) {
-        printf("Unable to open input file: %s.\n", inFileName);
-        exit(1);
-    }
-    if (fout == NULL) {
-        printf("Unable to open output file: %s.\n", outFileName);
-        exit(1);
-    }
-
-    int fileSize  = fsize(inFileName);
-    int numBlocks = fileSize/16;
-
-    // Write the WAV header
-    int  numSamples = numBlocks*16;
-    writeWavHeader(fout, numSamples, sampleRate, bitDepth, 1);
-
-    unsigned char in[16];  // Input MT1 RDAC block
-    int           out[16]; // Output 16-bit samples
-
-    int d0 = 0;
-
-    if (bitDepth == 24) {
-        for (i=0; i<numBlocks; i++) {
-            fread(in, 1, 16, fin);
-            decodeMT1(d0, in, out);
-            writeWavSamples16as24(fout, out);
-            d0 = out[15];
-        }
-    }
-    else if (bitDepth == 16) {
-        for (i=0; i<numBlocks; i++) {
-            fread(in, 1, 16, fin);
-            decodeMT1(d0, in, out);
-            writeWavSamples16(fout, out);
-            d0 = out[15];
-        }
-    }
-
-    fclose(fin);
-    fclose(fout);
-}
-//*****************************************************************************
-void convertMT2(char *inFileName, char *outFileName, int sampleRate, int bitDepth, char *clusterSize)
-{
-    int i;
-
-    FILE *fin  = fopen(inFileName,  "rb");
-    FILE *fout = fopen(outFileName, "wb");
-
-    if (fin == NULL) {
-        printf("Unable to open input file: %s.\n", inFileName);
-        exit(1);
-    }
-    if (fout == NULL) {
-        printf("Unable to open output file: %s.\n", outFileName);
-        exit(1);
-    }
-
-    int fileSize  = fsize(inFileName);
-
-    // Determine number of blocks based on page size (for alignment)
-    int pageSize      = 32768;
-    int blocksPerPage = 2730;
-
-    if (stricmp(clusterSize,"32k") == 0) {
-        pageSize      = 32768;
-        blocksPerPage = 2730;
-    }
-    else if (stricmp(clusterSize,"64k") == 0) {
-        pageSize      = 65536;
-        blocksPerPage = 5460;
-    }
-
-    int pagePadBytes  = pageSize - blocksPerPage*12;
-    int numPages      = ((int)fileSize)/pageSize;
-    int leftOverBytes = ((int)fileSize)%pageSize;
-    int numBlocks     = numPages*blocksPerPage + leftOverBytes/12;
-
-    // Write the WAV header
-    int  numSamples = numBlocks*16;
-    writeWavHeader(fout, numSamples, sampleRate, bitDepth, 1);
-
-
-    unsigned char in[12];  // Input MT2 RDAC block
-    int           out[16]; // Output 16-bit samples
-    unsigned char dummy[200];
-
-    int d0 = 0;
-
-    if (bitDepth == 24) {
-        for (i=0; i<numBlocks; i++) {
-            fread(in, 1, 12, fin);
-            decodeMT2(d0, in, out);
-            writeWavSamples16as24(fout, out);
-            d0 = out[15];
-            // Check if at end of page boundary - if so, eat pad bytes.
-            if ((i+1)%blocksPerPage == 0) fread(dummy, 1, pagePadBytes, fin);
-        }
-    }
-    else if (bitDepth == 16) {
-        for (i=0; i<numBlocks; i++) {
-            fread(in, 1, 12, fin);
-            decodeMT2(d0, in, out);
-            writeWavSamples16(fout, out);
-            d0 = out[15];
-            // Check if at end of page boundary - if so, eat pad bytes.
-            if ((i+1)%blocksPerPage == 0) fread(dummy, 1, pagePadBytes, fin);
-        }
-    }
-
-    fclose(fin);
-    fclose(fout);
-}
-//*****************************************************************************
-void convertM16(char *inFileName, char *outFileName, int sampleRate, int bitDepth)
-{
-    int i;
-
-    FILE *fin  = fopen(inFileName,  "rb");
-    FILE *fout = fopen(outFileName, "wb");
-
-    if (fin == NULL) {
-        printf("Unable to open input file: %s.\n", inFileName);
-        exit(1);
-    }
-    if (fout == NULL) {
-        printf("Unable to open output file: %s.\n", outFileName);
-        exit(1);
-    }
-
-    int fileSize  = fsize(inFileName);
-    int numBlocks = fileSize/32;
-
-    // Write the WAV header
-    int  numSamples = numBlocks*16;
-    writeWavHeader(fout, numSamples, sampleRate, bitDepth, 1);
-
-    unsigned char in[32];  // Input M16 block
-    int           out[16]; // Output 16-bit samples
-
-    if (bitDepth == 24) {
-        for (i=0; i<numBlocks; i++) {
-            fread(in, 1, 32, fin);
-            decodeM16(in, out);
-            writeWavSamples16as24(fout, out);
-        }
-    }
-    else if (bitDepth == 16) {
-        for (i=0; i<numBlocks; i++) {
-            fread(in, 1, 32, fin);
-            decodeM16(in, out);
-            writeWavSamples16(fout, out);
-        }
-    }
-
-    fclose(fin);
-    fclose(fout);
-}
-//*****************************************************************************
-void convertM24(char *inFileName, char *outFileName, int sampleRate, int bitDepth, char *clusterSize)
-{
-    int i;
-
-    FILE *fin  = fopen(inFileName,  "rb");
-    FILE *fout = fopen(outFileName, "wb");
-
-    if (fin == NULL) {
-        printf("Unable to open input file: %s.\n", inFileName);
-        exit(1);
-    }
-    if (fout == NULL) {
-        printf("Unable to open output file: %s.\n", outFileName);
-        exit(1);
-    }
-
-    int fileSize  = fsize(inFileName);
-
-    // Determine number of blocks based on page size (for alignment)
-    int pageSize      = 32768;
-    int blocksPerPage = 2730;
-
-    if (stricmp(clusterSize,"32k") == 0) {
-        pageSize      = 32768;
-        blocksPerPage = 682;
-    }
-    else if (stricmp(clusterSize,"64k") == 0) {
-        pageSize      = 65536;
-        blocksPerPage = 1364;
-    }
-
-    int pagePadBytes  = pageSize - blocksPerPage*48;
-    int numPages      = ((int)fileSize)/pageSize;
-    int leftOverBytes = ((int)fileSize)%pageSize;
-    int numBlocks     = numPages*blocksPerPage + leftOverBytes/48;
-
-    // Write the WAV header
-    int  numSamples = numBlocks*16;
-    writeWavHeader(fout, numSamples, sampleRate, bitDepth, 1);
-
-    unsigned char in[48];  // Input M24 block
-    int           out[16]; // Output 16-bit samples
-    unsigned char dummy[200];
-
-    if (bitDepth == 24) {
-        for (i=0; i<numBlocks; i++) {
-            fread(in, 1, 48, fin);
-            decodeM24(in, out);
-            writeWavSamples24(fout, out);
-            // Check if at end of page boundary - if so, eat pad bytes.
-            if ((i+1)%blocksPerPage == 0) fread(dummy, 1, pagePadBytes, fin);
-        }
-    }
-    else if (bitDepth == 16) {
-        for (i=0; i<numBlocks; i++) {
-            fread(in, 1, 48, fin);
-            decodeM24(in, out);
-            writeWavSamples24as16(fout, out);
-            // Check if at end of page boundary - if so, eat pad bytes.
-            if ((i+1)%blocksPerPage == 0) fread(dummy, 1, pagePadBytes, fin);
-        }
-    }
-
-    fclose(fin);
-    fclose(fout);
-}
-//*****************************************************************************
-void convertCDR(char *inFileName, char *outFileName, int sampleRate, int bitDepth)
-{
-    int i;
-
-    FILE *fin  = fopen(inFileName,  "rb");
-    FILE *fout = fopen(outFileName, "wb");
-
-    if (fin == NULL) {
-        printf("Unable to open input file: %s.\n", inFileName);
-        exit(1);
-    }
-    if (fout == NULL) {
-        printf("Unable to open output file: %s.\n", outFileName);
-        exit(1);
-    }
-
-    int fileSize  = fsize(inFileName);
-    int numBlocks = fileSize/64;
-
-    // Write the WAV header
-    int  numSamples = numBlocks*16;
-    writeWavHeader(fout, numSamples, sampleRate, bitDepth, 2);
-
-    unsigned char in[64];  // Input CDR block
-    int           out[32]; // Output 16-bit samples (2 channels)
-
-    if (bitDepth == 24) {
-        for (i=0; i<numBlocks; i++) {
-            fread(in, 1, 64, fin);
-            decodeCDR(in, out);
-            writeWavSamples16as24Stereo(fout, out);
-        }
-    }
-    else if (bitDepth == 16) {
-        for (i=0; i<numBlocks; i++) {
-            fread(in, 1, 64, fin);
-            decodeCDR(in, out);
-            writeWavSamples16Stereo(fout, out);
-        }
-    }
-
-    fclose(fin);
-    fclose(fout);
-}
-//*****************************************************************************
-int isSupportedMode(char *mode)
-{
-    if (stricmp(mode, "mtp") == 0) return 1;
-    if (stricmp(mode, "vsr") == 0) return 1;
-    if (stricmp(mode, "mt1") == 0) return 1;
-    if (stricmp(mode, "mt2") == 0) return 1;
-    if (stricmp(mode, "m16") == 0) return 1;
-    if (stricmp(mode, "m24") == 0) return 1;
-    if (stricmp(mode, "cdr") == 0) return 1;
+    convert(mode, inFileName, outFileName, sampleRate, bitDepth, clusterSize);
     return 0;
+}
+//*****************************************************************************
+void convert(const modeInfo *mode, char *inFileName, char *outFileName,
+             int sampleRate, int bitDepth, char *clusterSize)
+{
+    FILE *fin  = fopen(inFileName,  "rb");
+    FILE *fout = fopen(outFileName, "wb");
+
+    if (fin == NULL) {
+        printf("Unable to open input file: %s.\n", inFileName);
+        exit(1);
+    }
+    if (fout == NULL) {
+        printf("Unable to open output file: %s.\n", outFileName);
+        exit(1);
+    }
+
+    int fileSize = fsize(inFileName);
+
+    // Work out how many whole blocks the file holds. Clustered modes (MT2,
+    // M24) fit a fixed number of blocks into each cluster and pad the rest.
+    int blocksPerPage = 0;
+    int pagePadBytes  = 0;
+    int numBlocks;
+
+    if (mode->blocksPer32k > 0) {
+        int pageSize  = (stricmp(clusterSize, "64k") == 0) ? 65536 : 32768;
+        blocksPerPage = (pageSize == 65536) ? mode->blocksPer64k : mode->blocksPer32k;
+        pagePadBytes  = pageSize - blocksPerPage*mode->blockBytes;
+        numBlocks     = (fileSize/pageSize)*blocksPerPage
+                      + (fileSize%pageSize)/mode->blockBytes;
+    }
+    else {
+        numBlocks = fileSize/mode->blockBytes;
+    }
+
+    // Write the WAV header
+    writeWavHeader(fout, numBlocks*16, sampleRate, bitDepth, mode->channels);
+
+    unsigned char in[64];    // one input block (64 bytes is the largest, CDR)
+    unsigned char pad[200];  // cluster padding is skipped into here
+    int           out[32];   // 16 decoded frames, up to 2 channels
+    int           state = 0;
+    int           i;
+
+    for (i = 0; i < numBlocks; i++) {
+        if (fread(in, 1, mode->blockBytes, fin) != (size_t)mode->blockBytes) {
+            printf("Warning: %s ended early (block %d of %d).\n", inFileName, i, numBlocks);
+            break;
+        }
+
+        mode->decode(&state, in, out);
+
+        if (mode->channels == 2) {
+            if (bitDepth == 24) writeWavSamples16as24Stereo(fout, out);
+            else                writeWavSamples16Stereo(fout, out);
+        }
+        else if (mode->nativeBits == 24) {
+            if (bitDepth == 24) writeWavSamples24(fout, out);
+            else                writeWavSamples24as16(fout, out);
+        }
+        else {
+            if (bitDepth == 24) writeWavSamples16as24(fout, out);
+            else                writeWavSamples16(fout, out);
+        }
+
+        // At the end of each cluster, skip its padding. A file may end exactly
+        // on a cluster boundary, so a short read here is not an error.
+        if (blocksPerPage > 0 && (i+1)%blocksPerPage == 0) {
+            if (fread(pad, 1, pagePadBytes, fin) != (size_t)pagePadBytes) break;
+        }
+    }
+
+    fclose(fin);
+    fclose(fout);
 }
 //*****************************************************************************
 int isSupportedClusterSize(char *size)
